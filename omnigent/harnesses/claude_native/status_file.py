@@ -164,6 +164,7 @@ def resolve_status_file(
     expected_session_id: str | None,
     config_dir: Path | None = None,
     now: float | None = None,
+    proc_root: Path = Path("/proc"),
 ) -> Path | None:
     """Resolve the status file for a launched Claude session.
 
@@ -181,14 +182,79 @@ def resolve_status_file(
     :param pane_pid: The tmux pane pid, or ``None`` when unknown.
     :param expected_session_id: Claude session uuid from the bridge, or
         ``None`` before the first hook reports it.
-    :param config_dir: Explicit Claude config dir override (tests).
+    The directory searched is the pane's own: Claude writes the file under
+    the ``CLAUDE_CONFIG_DIR`` *it* was started with, which a launcher shim
+    (claude-swap gives each account its own config dir) can set to something
+    the runner's environment does not carry. When the pane's environment
+    names one, it is searched first, then the runner's default.
+
+    :param config_dir: Explicit Claude config dir override (tests). When
+        given, only that directory is searched.
     :param now: Monotonic-independent wall clock override (tests); uses
         :func:`time.time` when ``None``.
+    :param proc_root: Where process environments are read from (tests).
     :returns: The resolved file path, or ``None`` when no confident match
         exists yet (caller falls back to the PTY watcher).
     """
-    directory = sessions_dir(config_dir)
+    for directory in _candidate_dirs(config_dir, pane_pid, proc_root):
+        found = _resolve_in(
+            directory,
+            pane_pid=pane_pid,
+            expected_session_id=expected_session_id,
+            now=now,
+        )
+        if found is not None:
+            return found
+    return None
 
+
+def _candidate_dirs(config_dir: Path | None, pane_pid: int | None, proc_root: Path) -> list[Path]:
+    """The ``sessions`` directories to search, the pane's own first."""
+    if config_dir is not None:
+        return [sessions_dir(config_dir)]
+    dirs: list[Path] = []
+    if pane_pid is not None:
+        pane_config = process_config_dir(pane_pid, proc_root=proc_root)
+        if pane_config is not None:
+            dirs.append(sessions_dir(pane_config))
+    default = sessions_dir()
+    if default not in dirs:
+        dirs.append(default)
+    return dirs
+
+
+def process_config_dir(pid: int, *, proc_root: Path = Path("/proc")) -> Path | None:
+    """The ``CLAUDE_CONFIG_DIR`` a running process was started with.
+
+    Reads ``<proc_root>/<pid>/environ`` (Linux). Returns ``None`` when the
+    process is gone, the file is unreadable (another user, no ``/proc``), or
+    the variable is unset or empty. Only this one variable is extracted; the
+    rest of the environment is never kept or logged.
+
+    :param pid: The process to read.
+    :param proc_root: The procfs mount (tests point it elsewhere).
+    :returns: The directory, with ``~`` expanded, or ``None``.
+    """
+    try:
+        raw = (proc_root / str(pid) / "environ").read_bytes()
+    except OSError:
+        return None
+    prefix = b"CLAUDE_CONFIG_DIR="
+    for entry in raw.split(b"\0"):
+        if entry.startswith(prefix):
+            value = entry[len(prefix) :].decode("utf-8", errors="surrogateescape")
+            return Path(value).expanduser() if value else None
+    return None
+
+
+def _resolve_in(
+    directory: Path,
+    *,
+    pane_pid: int | None,
+    expected_session_id: str | None,
+    now: float | None,
+) -> Path | None:
+    """Pid lookup, then the bounded sessionId scan, in one directory."""
     if pane_pid is not None:
         candidate = directory / f"{pane_pid}.json"
         record = _read_json_file(candidate)

@@ -10,14 +10,19 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
+
+import pytest
 
 from omnigent.harnesses.claude_native.status_file import (
     IDLE,
     RUNNING,
     SessionStatusPoller,
+    process_config_dir,
     read_session_status,
     resolve_status_file,
     sessions_dir,
@@ -505,3 +510,127 @@ def test_parked_session_stays_running_indefinitely(tmp_path: Path) -> None:
     poller.tick()
     assert published == [(RUNNING, "input needed")]
     assert poller.blocked_on == "input needed"
+
+
+# --- The pane's own CLAUDE_CONFIG_DIR (VIN-96935) ----------------------------
+# A launcher shim (claude-swap) starts Claude with its own CLAUDE_CONFIG_DIR, so
+# Claude writes <that dir>/sessions/<pid>.json while the runner's environment
+# names no such dir. Looking only in the runner's dir never resolved the file,
+# the runner never saw the turn end, and every later message stayed buffered.
+
+
+def _fake_environ(proc_root: Path, pid: int, env: dict[str, str]) -> None:
+    """Write a procfs-style ``<proc_root>/<pid>/environ`` (NUL-separated)."""
+    directory = proc_root / str(pid)
+    directory.mkdir(parents=True, exist_ok=True)
+    blob = b"\0".join(f"{k}={v}".encode() for k, v in env.items()) + b"\0"
+    (directory / "environ").write_bytes(blob)
+
+
+def test_process_config_dir_reads_only_that_variable(tmp_path: Path) -> None:
+    """The pane's ``CLAUDE_CONFIG_DIR`` is read from its environ."""
+    proc = tmp_path / "proc"
+    _fake_environ(proc, 11, {"PATH": "/bin", "CLAUDE_CONFIG_DIR": "/acct/a", "TOKEN": "x"})
+    assert process_config_dir(11, proc_root=proc) == Path("/acct/a")
+
+
+def test_process_config_dir_none_when_unset_empty_or_gone(tmp_path: Path) -> None:
+    """Unset, empty, or a vanished process all mean "no pane dir"."""
+    proc = tmp_path / "proc"
+    _fake_environ(proc, 12, {"PATH": "/bin"})
+    _fake_environ(proc, 13, {"CLAUDE_CONFIG_DIR": ""})
+    assert process_config_dir(12, proc_root=proc) is None
+    assert process_config_dir(13, proc_root=proc) is None
+    assert process_config_dir(14, proc_root=proc) is None
+
+
+def test_resolve_finds_the_file_under_the_panes_config_dir(tmp_path: Path, monkeypatch) -> None:
+    """The runner has no CLAUDE_CONFIG_DIR; the pane's dir holds the file."""
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    proc = tmp_path / "proc"
+    account = tmp_path / "account"
+    _fake_environ(proc, 21, {"CLAUDE_CONFIG_DIR": str(account)})
+    _write_session_file(account / "sessions", pid=21, session_id="s", status="busy")
+    path = resolve_status_file(pane_pid=21, expected_session_id="s", proc_root=proc)
+    assert path == account / "sessions" / "21.json"
+
+
+def test_resolve_scans_the_panes_dir_by_session_id(tmp_path: Path, monkeypatch) -> None:
+    """A wrapper between pane and claude: the sessionId scan runs in the pane's dir."""
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    proc = tmp_path / "proc"
+    account = tmp_path / "account"
+    _fake_environ(proc, 31, {"CLAUDE_CONFIG_DIR": str(account)})
+    _write_session_file(account / "sessions", pid=32, session_id="s", status="idle")
+    path = resolve_status_file(pane_pid=31, expected_session_id="s", proc_root=proc)
+    assert path == account / "sessions" / "32.json"
+
+
+def test_resolve_prefers_the_panes_dir_then_falls_back_to_the_runners(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Both dirs are searched, the pane's first."""
+    runner_dir = tmp_path / "runner-cfg"
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(runner_dir))
+    proc = tmp_path / "proc"
+    account = tmp_path / "account"
+    _fake_environ(proc, 41, {"CLAUDE_CONFIG_DIR": str(account)})
+    _write_session_file(runner_dir / "sessions", pid=41, session_id="s", status="idle")
+    # Only the runner's dir has it: still found.
+    assert resolve_status_file(pane_pid=41, expected_session_id="s", proc_root=proc) == (
+        runner_dir / "sessions" / "41.json"
+    )
+    # Both have it: the pane's wins.
+    _write_session_file(account / "sessions", pid=41, session_id="s", status="busy")
+    assert resolve_status_file(pane_pid=41, expected_session_id="s", proc_root=proc) == (
+        account / "sessions" / "41.json"
+    )
+
+
+def test_explicit_config_dir_ignores_the_pane(tmp_path: Path) -> None:
+    """An explicit ``config_dir`` is the only directory searched."""
+    proc = tmp_path / "proc"
+    account = tmp_path / "account"
+    _fake_environ(proc, 51, {"CLAUDE_CONFIG_DIR": str(account)})
+    _write_session_file(account / "sessions", pid=51, session_id="s", status="busy")
+    assert (
+        resolve_status_file(
+            pane_pid=51, expected_session_id="s", config_dir=tmp_path / "other", proc_root=proc
+        )
+        is None
+    )
+
+
+@pytest.mark.skipif(not Path("/proc/self/environ").exists(), reason="needs Linux procfs")
+def test_poller_resolves_a_real_process_started_with_its_own_config_dir(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """End to end: a real child with CLAUDE_CONFIG_DIR set; the runner has none."""
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    account = tmp_path / "account"
+    env = {**os.environ, "CLAUDE_CONFIG_DIR": str(account)}
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        env=env,
+    )
+    try:
+        assert process_config_dir(child.pid) == account
+        _write_session_file(account / "sessions", pid=child.pid, session_id="s", status="busy")
+        published: list[str] = []
+        poller = SessionStatusPoller(
+            on_status=lambda status, _reason: published.append(status),
+            pane_pid_getter=_StubPidGetter(child.pid),
+            session_id_getter=lambda: "s",
+        )
+        poller.tick()
+        assert poller.active
+        assert published == [RUNNING]
+        _write_session_file(account / "sessions", pid=child.pid, session_id="s", status="idle")
+        poller.tick()
+        assert published == [RUNNING, IDLE]
+    finally:
+        child.kill()
+        child.wait()
