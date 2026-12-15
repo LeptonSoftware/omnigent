@@ -2344,6 +2344,29 @@ class SqlAlchemyConversationStore(ConversationStore):
             [data] = self._decode_item_data_batch([row.data])
             return _to_item(row, data)
 
+    def latest_item_id_for_response(self, conversation_id: str, response_id: str) -> str | None:
+        """
+        Return the id of the newest item that belongs to *response_id*, or ``None``.
+
+        One query that reads only ids and positions, so a response id that is
+        absent costs a single round trip instead of paging the whole transcript.
+
+        :param conversation_id: The conversation to look in, e.g. ``"conv_abc123"``.
+        :param response_id: The response the item belongs to, e.g. ``"resp_abc123"``.
+        :returns: The newest matching item's id, or ``None`` when no item matches.
+        """
+        with self._conv_session("find_latest_response_item") as session:
+            return session.execute(
+                select(SqlConversationItem.id)
+                .where(
+                    SqlConversationItem.workspace_id == current_workspace_id(),
+                    SqlConversationItem.conversation_id == conversation_id,
+                    SqlConversationItem.response_id == response_id,
+                )
+                .order_by(desc(SqlConversationItem.position))
+                .limit(1)
+            ).scalar_one_or_none()
+
     def list_items(
         self,
         conversation_id: str,

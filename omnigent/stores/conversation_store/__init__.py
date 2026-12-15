@@ -705,6 +705,27 @@ class ConversationStore(ABC):
         """
         ...
 
+    def latest_item_id_for_response(self, conversation_id: str, response_id: str) -> str | None:
+        """
+        Return the id of the newest item that belongs to *response_id*, or ``None``.
+
+        The default pages through :meth:`list_items`; database-backed stores
+        override it with a single query.
+
+        :param conversation_id: The conversation to look in, e.g. ``"conv_abc123"``.
+        :param response_id: The response the item belongs to, e.g. ``"resp_abc123"``.
+        :returns: The newest matching item's id, or ``None`` when no item matches.
+        """
+        after: str | None = None
+        while True:
+            page = self.list_items(conversation_id, order="desc", limit=100, after=after)
+            for item in page.data:
+                if item.response_id == response_id:
+                    return item.id
+            if not page.has_more or page.last_id is None:
+                return None
+            after = page.last_id
+
     @abstractmethod
     def list_items(
         self,
