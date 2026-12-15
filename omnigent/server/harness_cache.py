@@ -70,17 +70,38 @@ def _workspace_id() -> int:
 def cache_resolved_harness(resolve: _F) -> _F:
     """Wrap ``_resolve_harness_impl`` so repeat lookups skip the store.
 
-    Calls with no bound agent, or with a per-session harness override, pass
-    straight through: they never touch the store.
+    Calls with no bound agent, with a per-session harness override, or with a
+    caller-held agent row (``agent`` / ``agents_by_id``) pass straight through:
+    they never touch the store.
 
-    :param resolve: The real resolver, ``(conv, *, agent_store, agent_cache)``.
+    :param resolve: The real resolver, ``(conv, *, agent_store, agent_cache,
+        agents_by_id, agent)``.
     :returns: The caching resolver with the same signature.
     """
 
     @functools.wraps(resolve)
-    def wrapper(conv: Any, *, agent_store: Any = None, agent_cache: Any = None) -> Any:
-        if conv is None or conv.harness_override or conv.agent_id is None:
-            return resolve(conv, agent_store=agent_store, agent_cache=agent_cache)
+    def wrapper(
+        conv: Any,
+        *,
+        agent_store: Any = None,
+        agent_cache: Any = None,
+        agents_by_id: Any = None,
+        agent: Any = None,
+    ) -> Any:
+        if (
+            conv is None
+            or conv.harness_override
+            or conv.agent_id is None
+            or agents_by_id is not None
+            or (agent is not None and agent.id == conv.agent_id)
+        ):
+            return resolve(
+                conv,
+                agent_store=agent_store,
+                agent_cache=agent_cache,
+                agents_by_id=agents_by_id,
+                agent=agent,
+            )
         ttl = _ttl_seconds()
         if ttl <= 0:
             return resolve(conv, agent_store=agent_store, agent_cache=agent_cache)

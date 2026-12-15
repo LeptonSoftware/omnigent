@@ -85,7 +85,7 @@ import os
 import re
 import time
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 from urllib.parse import urlsplit
@@ -538,9 +538,7 @@ def _parse_legacy_until(raw: str) -> datetime | None:
         return None
     try:
         if len(raw) == 10:
-            return datetime.combine(
-                date.fromisoformat(raw), datetime.min.time(), tzinfo=timezone.utc
-            )
+            return datetime.combine(date.fromisoformat(raw), datetime.min.time(), tzinfo=UTC)
         parsed = datetime.fromisoformat(raw)
     except ValueError:
         raise SessionSigningConfigError(

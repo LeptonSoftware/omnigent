@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import base64
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -231,7 +231,7 @@ def test_expired_token_is_refused() -> None:
 
 def test_hs256_is_accepted_before_the_legacy_date_and_refused_after() -> None:
     token = _hs256(_claims())
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
 
     assert _eddsa_keys(legacy_until=now + timedelta(days=1)).decode(token)["sub"] == (
         "alice@example.com"
@@ -262,7 +262,7 @@ def test_none_and_foreign_algorithms_are_refused() -> None:
 
 
 def test_verification_cache_never_outlives_the_legacy_deadline() -> None:
-    deadline = datetime.now(timezone.utc) + timedelta(seconds=30)
+    deadline = datetime.now(UTC) + timedelta(seconds=30)
     keys = _eddsa_keys(legacy_until=deadline)
     token = _hs256(_claims(exp=int(time.time()) + 3600))
 
@@ -292,7 +292,7 @@ def _accounts_config(keys: SessionSigningKeys | None) -> AccountsConfig:
 
 
 def test_provider_accepts_eddsa_bearer_and_mints_eddsa_runner_tokens() -> None:
-    keys = _eddsa_keys(legacy_until=datetime.now(timezone.utc) - timedelta(seconds=1))
+    keys = _eddsa_keys(legacy_until=datetime.now(UTC) - timedelta(seconds=1))
     provider = UnifiedAuthProvider(source="accounts", accounts_config=_accounts_config(keys))
 
     runner_token = provider.mint_runner_token("alice", 300)
@@ -343,7 +343,7 @@ def test_startup_loads_key_file_and_settings(
     assert keys.mode == MODE_EDDSA
     assert keys.issuer == _ISSUER
     assert keys.audience == ("omnigent", "jarvis", "console")
-    assert keys.legacy_hs256_until == datetime(2099, 1, 31, tzinfo=timezone.utc)
+    assert keys.legacy_hs256_until == datetime(2099, 1, 31, tzinfo=UTC)
     assert [k.kid for k in keys.verification_keys] == [
         jwk_thumbprint(current.public_key()),
         jwk_thumbprint(previous.public_key()),
@@ -422,7 +422,7 @@ async def test_jwks_route_is_public_and_cacheable(
 
 def _window_open() -> SessionSigningKeys:
     """EdDSA keys still inside the HS256 window."""
-    return _eddsa_keys(legacy_until=datetime.now(timezone.utc) + timedelta(days=1))
+    return _eddsa_keys(legacy_until=datetime.now(UTC) + timedelta(days=1))
 
 
 def _hs256_verifiers() -> list[SessionSigningKeys]:

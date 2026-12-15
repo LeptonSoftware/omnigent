@@ -100,7 +100,11 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_World]:
     refresh_outages: list[int] = [0]  # answer this many refreshes with 503
 
     def _post_to_server(
-        url: str, *, data: dict[str, str] | None = None, timeout: float | None = None
+        url: str,
+        *,
+        data: dict[str, str] | None = None,
+        timeout: float | None = None,
+        headers: dict[str, str] | None = None,
     ) -> httpx.Response:
         assert url == f"{_SERVER}/oauth/token"
         refresh_posts.append((data or {}).get("refresh_token", ""))
@@ -402,17 +406,20 @@ async def test_host_with_a_revoked_grant_backs_off_and_refreshes_once(
     world.client.post("/oauth/revoke", data={"refresh_token": world.refresh_token})
     server = _Server()
 
-    waits, _ = await _run_connected_host(monkeypatch, server)
+    waits, post_times = await _run_connected_host(monkeypatch, server)
 
     from omnigent.host.connect import _AUTH_REJECT_ESCALATE_ATTEMPTS, _RECONNECT_BASE_S
 
     refusals = waits[1:]  # waits[0] follows the first, accepted tunnel
     assert len(refusals) > _AUTH_REJECT_ESCALATE_ATTEMPTS
     assert all(w > _RECONNECT_BASE_S for w in refusals[1:])  # never reset to 0.5 s
-    assert refusals[_AUTH_REJECT_ESCALATE_ATTEMPTS:] == [60.0] * len(
-        refusals[_AUTH_REJECT_ESCALATE_ATTEMPTS:]
-    )
-    assert world.refresh_posts == [world.refresh_token]
+    # Past the streak a dead login never redials faster than the slow floor.
+    assert all(w >= 60.0 for w in refusals[_AUTH_REJECT_ESCALATE_ATTEMPTS:])
+    # The dead grant is asked again only on its slow recheck, never once per dial.
+    assert set(world.refresh_posts) == {world.refresh_token}
+    assert len(world.refresh_posts) < len(refusals) // 4
+    gaps = [later - earlier for earlier, later in itertools.pairwise(post_times)]
+    assert all(gap >= cli_auth.DEAD_GRANT_RECHECK_S * 0.5 for gap in gaps)
     assert server.recovered_at is None
 
 
@@ -687,9 +694,9 @@ async def test_dead_login_wait_ignores_rewrites_and_refused_tokens(
 
     async def _wait_while(change: object) -> float:
         started = time.monotonic()
+        assert callable(change)
         task = asyncio.create_task(host._wait_before_reconnect(0.6, watch_login=True))
         await asyncio.sleep(0.1)
-        assert callable(change)
         change()
         await task
         return time.monotonic() - started

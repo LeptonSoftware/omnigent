@@ -50,21 +50,35 @@ from collections.abc import Callable, Generator, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import filelock
 import httpx
 import pytest
-from playwright.sync_api import APIResponse, Error, Locator, Page, Route, expect
+from playwright.sync_api import (
+    APIResponse,
+    BrowserContext,
+    Error,
+    Locator,
+    Page,
+    Route,
+    expect,
+)
 
 from tests._helpers.compat import (
+    COMPAT_SERVER_VERSION_ENV,
     apply_runner_env,
     apply_server_env,
     compat_runner_cwd,
     compat_server_cwd,
+    compat_server_python,
+    meets_min_server_version,
     runner_executable,
     server_executable,
 )
+from tests._helpers.mock_llm import mock_llm_answers, mock_llm_url
 from tests._helpers.native_session import create_native_session
+from tests._helpers.operator_agents import operator_agent_store, post_operator_session
 from tests._helpers.session import bind_session_runner, bundle_files, post_session_bundle
 from tests._helpers.workspace_geometry import (
     workspace_bar_needs_collapse as workspace_bar_needs_collapse,
@@ -75,11 +89,13 @@ from tests.codex_parity.sidecar_harness import (
     build_sidecar_bin,
     start_codex_responses_sidecar,
 )
+from tests.helpers import ui_retry_capture
 from tests.helpers import ui_timings as timings
 from tests.helpers.ui_configuration import (
     _ALLOW_DEV_BASE_URL_ENV,
     ServerState,
     prepared_repro_environment,
+    validate_native_claude_mock_routing,
 )
 from tests.helpers.ui_configuration import (
     _CLAUDE_MOCK_MODEL as _CLAUDE_MOCK_MODEL,
@@ -89,6 +105,9 @@ from tests.helpers.ui_configuration import (
 )
 from tests.helpers.ui_configuration import (
     pytest_configure as pytest_configure,
+)
+from tests.helpers.ui_configuration import (
+    pytest_unconfigure as pytest_unconfigure,
 )
 from tests.helpers.ui_configuration import (
     temp_omnigent_mock_config as _temp_omnigent_mock_config,
@@ -144,22 +163,49 @@ def open_right_rail(page: Page) -> None:
     on the desktop viewport these tests run at, so the generous timeout covers
     the changed-files / terminals detection that gates the button.
 
+    With floating panes the header hides Collapse right panel while the rail is open, so the
+    rail's own Collapse right panel says it's open there.
+
     :param page: Playwright page already navigated to a ``/c/{id}`` route.
     :returns: None. Leaves the Workspace rail open.
     """
-    toggle = page.locator(
-        'button[aria-label="Expand right panel"], button[aria-label="Collapse right panel"]'
-    ).first
+    toggle = (
+        page.locator(
+            'header.chat-header button[aria-label="Expand right panel"], '
+            'header.chat-header button[aria-label="Collapse right panel"], '
+            'aside[aria-label="Workspace"] button[aria-label="Collapse right panel"]'
+        )
+        .filter(visible=True)
+        .first
+    )
     expect(toggle).to_be_visible(timeout=60_000)
     if toggle.get_attribute("aria-label") == "Expand right panel":
         toggle.click()
     expect(page.get_by_role("complementary", name="Workspace")).to_be_visible()
 
 
+def stub_session_pull_requests(
+    page: Page, listed: Callable[[], list[dict[str, Any]]], unlink: Callable[[str], None]
+) -> None:
+    """Answer the server's stored PR list for tests that stub the PR resources.
+
+    :param page: Playwright page, before it navigates.
+    :param listed: Returns the session's linked PRs as the stub currently has them.
+    :param unlink: Receives each URL the panel unlinks with ``DELETE``.
+    """
+
+    def respond(route: Route) -> None:
+        if route.request.method == "DELETE":
+            unlink(parse_qs(urlsplit(route.request.url).query)["url"][0])
+        route.fulfill(json={"object": "list", "data": listed(), "synced": True})
+
+    page.route(re.compile(r"/v1/sessions/[^/]+/pull-requests(?:\?|$)"), respond)
+
+
 def switch_markdown_view_mode(page: Page, file_viewer: Locator, mode: str) -> None:
     """Switch a markdown FileViewer to Preview / Edit / Source via the toolbar.
 
-    Markdown files default to the rendered Preview pane; the three modes live
+    Markdown files open in the rich editor; the three modes live
     behind a single "View mode" dropdown in the toolbar. Open that dropdown and
     pick the option. The menu renders in a portal (outside ``file_viewer``), so
     the menuitem is queried off ``page``, not the viewer locator.
@@ -171,31 +217,6 @@ def switch_markdown_view_mode(page: Page, file_viewer: Locator, mode: str) -> No
     """
     file_viewer.get_by_role("button", name=re.compile(r"^View mode")).first.click()
     page.get_by_role("menuitem", name=mode, exact=True).click()
-
-
-def open_previewable_files_in_preview(page: Page) -> None:
-    """Make Markdown, HTML, and notebook files open on the rendered Preview.
-
-    Seeds the stored FileViewer preferences before the app loads (Markdown
-    otherwise opens in the rich-text editor), so call it before ``page.goto``.
-
-    :param page: Playwright page that has not yet loaded the app.
-    :returns: None.
-    """
-    page.add_init_script(
-        """
-        window.localStorage.setItem(
-          "omnigent:file-view-preferences",
-          JSON.stringify({
-            diffActive: false,
-            diffLayout: "unified",
-            previewableViewMode: "preview",
-            hideWhitespace: false,
-            wrapLines: false,
-          }),
-        );
-        """
-    )
 
 
 # Populated by live_server for fixtures that need the server PID or runner ID.
@@ -321,6 +342,17 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     :param parser: The pytest option parser.
     """
     parser.addoption(
+        "--ui-dependency-smoke",
+        action="store_true",
+        default=False,
+        help="Deprecated; removal in 0.21.0. Run compatibility smoke and Codex sidecar consumers.",
+    )
+    parser.addoption(
+        "--ui-codex-sidecar-only",
+        action="store_true",
+        help="Run consumers of the Codex Responses sidecar before splitting into shards.",
+    )
+    parser.addoption(
         "--ui-base-url",
         default=None,
         help=(
@@ -394,23 +426,92 @@ def browser_type_launch_args(
 
 
 @pytest.fixture
-def browser_context_args(
-    browser_context_args: dict[str, Any],
-) -> dict[str, Any]:
+def browser_context_args(request: pytest.FixtureRequest) -> dict[str, Any]:
     """Return a new context options dict for each test.
 
     pytest-playwright already creates a fresh context for its function-scoped
     ``context`` and ``page`` fixtures. Keeping this wrapper function-scoped
     makes that contract explicit and prevents accidental mutable option reuse.
-    When ``OMNIGENT_E2E_RECORD_DIR`` is set, those fixtures record their video
+    pytest-playwright's session-scoped options are built from the configured
+    ``--video``, and an attempt that does not record drops their video
+    directory. When
+    ``OMNIGENT_E2E_RECORD_DIR`` is set, those fixtures record their video
     there unless ``--video`` already chose a directory.
     """
-    context_args = {**browser_context_args}
+    with ui_retry_capture.configured_capture(request.config):
+        context_args = {**request.getfixturevalue("browser_context_args")}
+    if request.config.getoption("--video") == "off":
+        context_args.pop("record_video_dir", None)
     record_dir = os.environ.get(_RECORD_DIR_ENV)
     if record_dir:
         Path(record_dir).mkdir(parents=True, exist_ok=True)
         context_args.setdefault("record_video_dir", record_dir)
     return context_args
+
+
+@pytest.fixture(scope="session")
+def _pw_api_request_contexts(request: pytest.FixtureRequest) -> Any:
+    """Set up pytest-playwright's API request tracing from the configured ``--tracing``.
+
+    pytest-playwright reads the option once, in the first test that needs it,
+    which is often a first attempt that records nothing.
+    """
+    with ui_retry_capture.configured_capture(request.config):
+        return request.getfixturevalue("_pw_api_request_contexts")
+
+
+def _unroute_before_close(context: BrowserContext) -> None:
+    """Make closing ``context`` remove its pages' and its own route handlers first.
+
+    A handler can still be replaying a request when its test ends. Once the
+    context closes, reading that response fails, and Playwright raises the error
+    on the worker's next call, in another test. ``ignoreErrors`` drops such late
+    failures; ``wait`` would block on routes a test parked and never handled.
+    One target failing to unroute must not leave the others' handlers in place,
+    and the context still closes; the first error, from any step, is raised.
+    """
+    close = context.close
+
+    def close_after_unrouting(*args: Any, **kwargs: Any) -> None:
+        first_error: Exception | None = None
+        try:
+            for target in (*context.pages, context):
+                try:
+                    target.unroute_all(behavior="ignoreErrors")
+                except Exception as exc:
+                    first_error = first_error or exc
+        finally:
+            try:
+                close(*args, **kwargs)
+            except Exception as exc:
+                first_error = first_error or exc
+        if first_error is not None:
+            raise first_error
+
+    context.close = close_after_unrouting  # type: ignore[method-assign]
+
+
+@pytest.fixture
+def new_context(
+    new_context: Callable[..., BrowserContext],
+) -> Callable[..., BrowserContext]:
+    """Create pytest-playwright's contexts so that closing one unroutes it first."""
+
+    def create(**kwargs: Any) -> BrowserContext:
+        context = new_context(**kwargs)
+        _unroute_before_close(context)
+        return context
+
+    return create
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_setup(item: pytest.Item) -> None:
+    """Skip Playwright artifacts on a first attempt that a retry can follow.
+
+    :param item: The test item about to run one attempt.
+    """
+    ui_retry_capture.start_attempt(item)
 
 
 @pytest.hookimpl(trylast=True)
@@ -428,11 +529,23 @@ def pytest_collection_modifyitems(
     bucket. That averages cost across shards without maintaining a
     durations file.
 
-    No-op unless both ``--splits`` and ``--group`` are passed, so local
-    runs and the non-sharded suites are unaffected. ``trylast`` lets the
-    repo-wide known-failures marking in ``tests/conftest.py`` tag items
-    first; markers travel with the items the slice keeps.
+    Optional sidecar selection precedes the split and includes indirect fixture
+    consumers. ``trylast`` lets repo-wide known-failure marking tag items first;
+    markers travel with the items the slice keeps.
     """
+    dependency = config.getoption("--ui-dependency-smoke")
+    if config.getoption("--ui-codex-sidecar-only") or dependency:
+        selected = [
+            item
+            for item in items
+            if "mocked_native_codex_session" in item.fixturenames
+            or (dependency and item.get_closest_marker("compat_smoke") is not None)
+        ]
+        if not selected:
+            raise pytest.UsageError("No Codex sidecar consumers collected")
+        config.hook.pytest_deselected(items=[item for item in items if item not in selected])
+        items[:] = selected
+
     splits = config.getoption("--splits")
     group = config.getoption("--group")
     if splits is None and group is None:
@@ -533,7 +646,6 @@ def mock_llm_server_url(
     if url := prepared_repro_environment()["OMNIGENT_REPRO_MODEL_URL"]:
         yield url
         return
-    mock_port = _find_free_port()
     mock_log = tmp_path_factory.mktemp("mock_llm_logs") / "mock_llm.log"
     log_handle = open(mock_log, "w")  # noqa: SIM115
 
@@ -541,24 +653,18 @@ def mock_llm_server_url(
         [
             sys.executable,
             str(_REPO_ROOT / "tests" / "server" / "integration" / "mock_llm_server.py"),
-            str(mock_port),
+            "0",
         ],
         env={**os.environ, "PYTHONPATH": str(_REPO_ROOT)},
         stdout=log_handle,
         stderr=subprocess.STDOUT,
     )
-    base_url = f"http://127.0.0.1:{mock_port}"
 
     # Wait for the mock server to be ready
     deadline = time.monotonic() + 10.0
     while time.monotonic() < deadline:
-        try:
-            resp = httpx.get(f"{base_url}/stats", timeout=1.0)
-            if resp.status_code == 200:
-                break
-        except httpx.ConnectError:
-            # Expected while the mock server is still booting.
-            pass
+        if (base_url := mock_llm_url(mock_log)) and mock_llm_answers(base_url):
+            break
         time.sleep(0.1)
     else:
         proc.kill()
@@ -602,12 +708,14 @@ def configure_mock_llm(
         ``error``, ``status_code``, ``delay``, ``truncate_after``
         (emit only N SSE events then end the stream, dropping the
         completion event — a mid-stream fault for exercising the SPA's
-        stream error/recovery UI).
+        stream error/recovery UI), ``stop_reason`` (override the terminal
+        Anthropic ``stop_reason`` on ``/v1/messages``, e.g. ``"max_tokens"``
+        for a reply cut off by the model's output-token limit).
     :param key: Queue key — typically the model name baked into the
         agent spec. Omitting it allocates an independent content queue when
         ``match`` is supplied, otherwise uses ``"default"``. Explicit keys replace
         existing queues. The helper in ``tests/e2e/conftest.py`` instead uses
-        the match token as its explicit key and has no ``required_tools`` parameter.
+        the match token as its explicit key.
     :param match: Optional substring to match against the user text for
         content-based routing (in addition to model-name routing).
     :param required_tools: Only consume responses when these tools are advertised.
@@ -641,7 +749,9 @@ def reset_mock_llm(mock_url: str) -> None:
     resp.raise_for_status()
 
 
-def seed_committed_items(session_id: str, items: list[Any]) -> None:
+def seed_committed_items(
+    session_id: str, items: list[Any], *, database_uri: str | None = None
+) -> None:
     """Append committed ``NewConversationItem``s straight into the store.
 
     For tests that need a settled transcript to act on but not the model's
@@ -655,6 +765,8 @@ def seed_committed_items(session_id: str, items: list[Any]) -> None:
     :param session_id: Session to append to, e.g. ``"conv_abc123"``.
     :param items: ``omnigent.entities.NewConversationItem`` values, in
         transcript order.
+    :param database_uri: Store of a server the test started itself, e.g.
+        ``"sqlite:////tmp/server.db"``; defaults to ``live_server``'s.
     :raises RuntimeError: If the server under test isn't one we spawned
         (``--ui-base-url``), so its database isn't reachable from here.
     """
@@ -662,7 +774,7 @@ def seed_committed_items(session_id: str, items: list[Any]) -> None:
         SqlAlchemyConversationStore,
     )
 
-    database_uri = _server_state.get("database_uri")
+    database_uri = database_uri or _server_state.get("database_uri")
     if not database_uri:
         raise RuntimeError(
             "seeding needs the spawned server's database; it is "
@@ -677,6 +789,7 @@ def seed_committed_turn(
     prompt: str,
     reply: str,
     response_id: str = "resp_seeded",
+    database_uri: str | None = None,
 ) -> None:
     """Write one committed user+assistant exchange straight into the store.
 
@@ -689,6 +802,7 @@ def seed_committed_turn(
     :param reply: Assistant message text, e.g. ``"pong"``.
     :param response_id: Response id shared by both items — per-message
         actions pass it as the turn anchor (e.g. a fork's truncation point).
+    :param database_uri: Passed to :func:`seed_committed_items`.
     """
     from omnigent.entities import MessageData, NewConversationItem
 
@@ -710,6 +824,7 @@ def seed_committed_turn(
                 ),
             ),
         ],
+        database_uri=database_uri,
     )
 
 
@@ -1061,6 +1176,25 @@ def live_server(
     # drop PYTHONPATH so the pinned old build in the compat venv resolves
     # instead of being shadowed by the worktree.
     apply_server_env(env, _REPO_ROOT)
+    # The shared server keeps per-task timers; dedicated v2 suites start their own.
+    # Pre-0.22 compatibility servers already default to the timers.
+    features = env.get("OMNIGENT_FEATURES", "")
+    compat_version = env.get(COMPAT_SERVER_VERSION_ENV) or "0"
+    # Workflow scenarios opt in only on servers that recognize the flag.
+    if "workflows" not in features and (
+        compat_server_python() is None or meets_min_server_version(compat_version, "0.23.0")
+    ):
+        features = ",".join(filter(None, (features, "workflows")))
+    # Files sent to terminals are taken only by a server with the flag, new in 0.25.0.
+    if "terminal_file_upload" not in features and (
+        compat_server_python() is None or meets_min_server_version(compat_version, "0.25.0")
+    ):
+        features = ",".join(filter(None, (features, "terminal_file_upload")))
+    env["OMNIGENT_FEATURES"] = features
+    if "automations_v2" not in features and (
+        compat_server_python() is None or meets_min_server_version(compat_version, "0.22.0")
+    ):
+        env["OMNIGENT_FEATURES"] = ",".join(filter(None, (features, "-automations_v2")))
     log_handle = open(log_path, "w")  # noqa: SIM115 — handle lives for Popen lifetime; closed in finally
     server_argv = [
         server_executable(),
@@ -1232,7 +1366,8 @@ def live_server(
     set_fallback_mock_llm(mock_url, "gpt-4o-mini", "Mock LLM response.")
 
     try:
-        yield base_url
+        with operator_agent_store(base_url, f"sqlite:///{db_path}", artifact_dir):
+            yield base_url
     finally:
         _server_state.clear()
         if runner_proc.poll() is None:
@@ -2340,11 +2475,23 @@ def _stop_recorded_context(item: pytest.Item) -> None:
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_makereport(
     item: pytest.Item, call: pytest.CallInfo[None]
-) -> Generator[None, None, None]:
-    """Stop the recording when the test body ends, before later fixtures tear down.
+) -> Generator[None, Any, None]:
+    """Finalize recordings, end an attempt's capture options, and reject skipped
+    tests in selected sidecar runs.
 
-    The ``context`` behind ``page`` otherwise outlives the session fixtures' teardown."""
-    yield
+    The ``context`` behind ``page`` otherwise outlives the session fixtures' teardown.
+    pytest-playwright keeps or deletes an attempt's artifacts in its own, inner
+    wrapper for the teardown report, before the options are restored here."""
+    outcome = yield
+    report = outcome.get_result()
+    if call.when == "teardown":
+        ui_retry_capture.finish_attempt(item.config)
+    if (
+        item.config.getoption("--ui-codex-sidecar-only")
+        or item.config.getoption("--ui-dependency-smoke")
+    ) and report.skipped:
+        report.outcome = "failed"
+        report.longrepr = f"Selected sidecar test skipped: {report.longrepr}"
     if call.when == "call" and _recording_requested(item):
         _stop_recorded_context(item)
 
@@ -2555,23 +2702,26 @@ def _bind_session_runner(base_url: str, session_id: str, runner_id: str) -> None
     bind_session_runner(httpx.patch, base_url, session_id, runner_id, timeout=10.0)
 
 
-def _create_bundled_session(base_url: str, runner_id: str, yaml_text: str) -> str:
+def _create_bundled_session(
+    base_url: str, runner_id: str, yaml_text: str, *, operator_authored: bool = False
+) -> str:
     """Register a session-scoped agent from *yaml_text* and bind its session.
 
-    The multipart ``POST /v1/sessions`` both registers the agent and creates
-    the session it is scoped to, returning that ``session_id`` directly — so
-    no separate create call is needed.
+    HTTP uploads validate user-authored specs. Operator fixtures with Python
+    tools or host paths use trusted local registration before creating by id.
 
     :param base_url: Spawned server base URL.
     :param runner_id: The token-bound runner id to bind.
     :param yaml_text: The agent spec body.
+    :param operator_authored: Provision a trusted operator fixture through local stores.
     :returns: The new session/conversation id.
     """
 
     data = yaml_text.encode()
     bundle_bytes = bundle_files({"config.yaml": data})
 
-    create = post_session_bundle(httpx.post, f"{base_url}/v1/sessions", bundle_bytes, timeout=30.0)
+    provision = post_operator_session if operator_authored else post_session_bundle
+    create = provision(httpx.post, f"{base_url}/v1/sessions", bundle_bytes, timeout=30.0)
     create.raise_for_status()
     session_id = str(create.json()["session_id"])
     _bind_session_runner(base_url, session_id, runner_id)
@@ -2743,6 +2893,8 @@ def _create_native_codex_session(
     runner_id: str,
     *,
     model: str | None = None,
+    labels: dict[str, str] | None = None,
+    terminal_launch_args: list[str] | None = None,
 ) -> str:
     """Register the ``codex-native`` wrapper agent and bind its session.
 
@@ -2766,15 +2918,20 @@ def _create_native_codex_session(
     :param base_url: Spawned server base URL.
     :param runner_id: The token-bound runner id to bind.
     :param model: Optional Codex model to pin in the wrapper spec.
+    :param labels: Extra session labels set at create, before Codex launches.
+    :param terminal_launch_args: Codex launch flags, e.g. a permission preset's.
     :returns: The new session/conversation id.
     """
     # Keep workspace session-local; runner-wide cwd changes other file surfaces.
+    metadata: dict[str, object] = {"workspace": str(_REPO_ROOT), "labels": labels or {}}
+    if terminal_launch_args is not None:
+        metadata["terminal_launch_args"] = terminal_launch_args
     created = create_native_session(
         httpx,
         base_url,
         harness="codex",
         model=model,
-        metadata={"workspace": str(_REPO_ROOT)},
+        metadata=metadata,
     )
     session_id = str(created["session_id"])
     _bind_session_runner(base_url, session_id, runner_id)
@@ -2829,7 +2986,9 @@ def native_claude_mock_session_context(
     Workflow-owned runners are already configured. Standalone tests temporarily
     install a mock provider regardless of ambient credential placeholders.
     ``terminal_launch_args`` are persisted on the session and passed to ``claude``.
+    Callers request ``claude_managed_settings`` to expose real machine routing.
     """
+    validate_native_claude_mock_routing(mock_llm_server_url)
     respawned = _ensure_runner_online(live_server, tmp_path_factory)
     runner_id = str(_server_state["runner_id"])
     with _temp_omnigent_mock_config(
@@ -2858,6 +3017,7 @@ def native_claude_mock_session(
     live_server: str,
     mock_llm_server_url: str,
     tmp_path_factory: pytest.TempPathFactory,
+    claude_managed_settings: None,
 ) -> Iterator[tuple[str, str]]:
     """A real Claude CLI using an explicitly configured mock provider."""
     with native_claude_mock_session_context(
@@ -2871,18 +3031,22 @@ def native_codex_mock_session(
     live_server: str,
     mock_llm_server_url: str,
     tmp_path_factory: pytest.TempPathFactory,
+    request: pytest.FixtureRequest,
 ) -> Iterator[tuple[str, str]]:
     """A real Codex CLI using an explicitly configured mock provider.
 
     Workflow-owned runners reuse their startup config; standalone tests install
-    a temporary mock provider regardless of ambient credentials.
+    a temporary mock provider regardless of ambient credentials. Indirect fixture
+    parameters supply session labels before Codex launches.
     """
     respawned = _ensure_runner_online(live_server, tmp_path_factory)
     runner_id = str(_server_state["runner_id"])
     with _temp_omnigent_mock_config(
         mock_llm_server_url, "codex", workflow_owned=bool(_server_state.get("workflow_owned"))
     ):
-        session_id = _create_native_codex_session(live_server, runner_id)
+        session_id = _create_native_codex_session(
+            live_server, runner_id, labels=getattr(request, "param", None)
+        )
         try:
             yield (live_server, session_id)
         finally:
