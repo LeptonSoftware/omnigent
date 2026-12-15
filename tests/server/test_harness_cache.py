@@ -32,11 +32,28 @@ def _conv(**overrides: Any) -> SimpleNamespace:
 def _counting_resolver(answer: str | None = "codex") -> tuple[Any, list[int]]:
     calls: list[int] = []
 
-    def resolve(conv: Any, *, agent_store: Any = None, agent_cache: Any = None) -> str | None:
+    def resolve(
+        conv: Any,
+        *,
+        agent_store: Any = None,
+        agent_cache: Any = None,
+        agents_by_id: Any = None,
+        agent: Any = None,
+    ) -> str | None:
         calls.append(1)
         return answer
 
     return harness_cache.cache_resolved_harness(resolve), calls
+
+
+def test_caller_held_agent_rows_bypass_the_cache() -> None:
+    resolve, calls = _counting_resolver()
+    store, cache = object(), _Cache()
+    held = SimpleNamespace(id="ag_1")
+    for _ in range(2):
+        assert resolve(_conv(), agent_store=store, agent_cache=cache, agent=held) == "codex"
+        assert resolve(_conv(), agent_store=store, agent_cache=cache, agents_by_id={}) == "codex"
+    assert len(calls) == 4
 
 
 def test_second_lookup_is_served_from_cache() -> None:

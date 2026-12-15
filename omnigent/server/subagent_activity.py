@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import logging
 import re
+from collections.abc import Iterator
 from typing import Literal
 
 from omnigent.entities import (
@@ -24,7 +25,8 @@ from omnigent.server.schemas import OutputItemDoneEvent
 from omnigent.stores import ConversationStore
 
 _logger = logging.getLogger(__name__)
-_TASK_NOTIFICATION_RE = re.compile(r"<task-notification>(.*?)</task-notification>", re.DOTALL)
+_TASK_NOTIFICATION_OPEN = "<task-notification>"
+_TASK_NOTIFICATION_CLOSE = "</task-notification>"
 _TERMINAL_TASK_STATUS_RE = re.compile(
     r"<status>\s*(completed|failed|cancelled|killed)\s*</status>"
 )
@@ -32,6 +34,8 @@ _TASK_ID_RE = re.compile(r"<(task-id|tool-use-id)>\s*([^<]+?)\s*</\1>")
 _COMPLETION_EVENT_TYPE = "session.subagent.completion-observed"
 _COMPLETION_RESOURCE_TYPE = "subagent_completion"
 _TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
+# A request sits a turn's worth of items before its response; 20 pages bounds the walk.
+_NATIVE_REQUEST_SCAN_PAGES = 20
 
 
 def native_subagent_terminal_status(
@@ -136,26 +140,35 @@ async def _recorded_completion_status(
     return None
 
 
+def _is_native_request(item: ConversationItem) -> bool:
+    return isinstance(item.data, SlashCommandData) or (
+        isinstance(item.data, MessageData) and item.data.role == "user" and not item.data.is_meta
+    )
+
+
 def _native_request_id(child_id: str, turn_id: str, store: ConversationStore) -> str | None:
-    """Find the request preceding this response, skipping native context turns."""
-    after: str | None = None
-    found_response = False
-    while True:
+    """Find the request preceding this response, skipping native context turns.
+
+    Callers may pass a turn id that is no response id at all (a tool-use or child
+    id), so the response is located with one lookup before any paging, and the walk
+    back to its request reads at most ``_NATIVE_REQUEST_SCAN_PAGES`` pages.
+    """
+    response_item_id = store.latest_item_id_for_response(child_id, turn_id)
+    if response_item_id is None:
+        return None
+    response_item = store.get_item(child_id, response_item_id)
+    if response_item is not None and _is_native_request(response_item):
+        return response_item.id
+    after = response_item_id
+    for _ in range(_NATIVE_REQUEST_SCAN_PAGES):
         page = store.list_items(child_id, order="desc", limit=100, after=after)
         for row in page.data:
-            found_response = found_response or row.response_id == turn_id
-            if found_response and (
-                isinstance(row.data, SlashCommandData)
-                or (
-                    isinstance(row.data, MessageData)
-                    and row.data.role == "user"
-                    and not row.data.is_meta
-                )
-            ):
+            if _is_native_request(row):
                 return row.id
         if not page.has_more or page.last_id is None:
             return None
         after = page.last_id
+    return None
 
 
 async def record_subagent_activity(
@@ -261,7 +274,7 @@ async def record_subagent_activity(
                     turn_id=child.labels.get("omnigent.claude_native.tool_use_id") or child.id,
                     status=completion_status,
                 )
-    except Exception:  # noqa: BLE001 — display metadata must not interrupt child delivery
+    except Exception:  # display metadata must not interrupt child delivery
         _logger.warning("Could not record subagent activity for %s", child_id, exc_info=True)
 
 
@@ -273,8 +286,20 @@ async def record_claude_subagent_return(
     """Match an actual Claude result to its child; launch handles are not results."""
     try:
         await _record_claude_subagent_return(parent_id, item, store)
-    except Exception:  # noqa: BLE001 — optional correlation must not interrupt transcript delivery
+    except Exception:  # optional correlation must not interrupt transcript delivery
         _logger.warning("Could not match Claude subagent result in %s", parent_id, exc_info=True)
+
+
+def _task_notification_bodies(text: str) -> Iterator[str]:
+    """Scan non-overlapping envelopes without retrying every unclosed opening tag."""
+    position = 0
+    while (start := text.find(_TASK_NOTIFICATION_OPEN, position)) >= 0:
+        start += len(_TASK_NOTIFICATION_OPEN)
+        end = text.find(_TASK_NOTIFICATION_CLOSE, start)
+        if end < 0:
+            return
+        yield text[start:end]
+        position = end + len(_TASK_NOTIFICATION_CLOSE)
 
 
 def _claude_completion_ids(
@@ -292,8 +317,7 @@ def _claude_completion_ids(
             text = block.get("text")
             if not isinstance(text, str):
                 continue
-            for notification in _TASK_NOTIFICATION_RE.finditer(text):
-                body = notification.group(1)
+            for body in _task_notification_bodies(text):
                 status_match = _TERMINAL_TASK_STATUS_RE.search(body)
                 if status_match is None:
                     continue
@@ -328,10 +352,12 @@ async def _record_claude_subagent_return(
     after: str | None = None
     while True:
         page = await asyncio.to_thread(
-            store.list_conversations,
-            kind="sub_agent",
-            parent_conversation_id=parent_id,
-            limit=100,
+            store.find_sub_agent_children_by_label_page,
+            parent_id,
+            {
+                "omnigent.claude_native.subagent_id": list(task_ids),
+                "omnigent.claude_native.tool_use_id": list(call_ids),
+            },
             after=after,
         )
         for child in page.data:

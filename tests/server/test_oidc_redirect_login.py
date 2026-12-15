@@ -31,7 +31,7 @@ from omnigent.db.utils import get_or_create_engine
 from omnigent.server.admin_list import AdminList
 from omnigent.server.auth import RESERVED_USER_LOCAL, UnifiedAuthProvider
 from omnigent.server.device_grant_store import DeviceGrantStore
-from omnigent.server.oidc import OIDCConfig, mint_session_cookie
+from omnigent.server.oidc import DEFAULT_REAUTH_MAX_AGE_SECONDS, OIDCConfig, mint_session_cookie
 from omnigent.server.routes.auth import (
     LOGIN_REDIRECT_ALLOW_HTTP_LOOPBACK_ENV,
     LOGIN_REDIRECT_TOKEN_TTL_ENV,
@@ -830,7 +830,7 @@ async def test_redirect_ticket_forces_a_password_when_the_caller_asks() -> None:
         ticket, _ = await _create_redirect_ticket(client)
         query = await _idp_authorize_query(client, f"/auth/login?ticket={ticket}&reauth=1")
     assert query["prompt"] == ["login"]
-    assert query["max_age"] == ["0"]
+    assert query["max_age"] == [str(DEFAULT_REAUTH_MAX_AGE_SECONDS)]
 
 
 async def test_consent_ticket_still_forces_a_password_without_reauth_in_the_url() -> None:
@@ -844,7 +844,7 @@ async def test_consent_ticket_still_forces_a_password_without_reauth_in_the_url(
         assert created.json()["login_url"] == f"/auth/login?ticket={ticket}&reauth=1"
         query = await _idp_authorize_query(client, f"/auth/login?ticket={ticket}")
     assert query["prompt"] == ["login"]
-    assert query["max_age"] == ["0"]
+    assert query["max_age"] == [str(DEFAULT_REAUTH_MAX_AGE_SECONDS)]
 
 
 async def test_unknown_ticket_still_forces_a_password() -> None:

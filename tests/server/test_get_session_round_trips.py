@@ -55,13 +55,14 @@ async def _measure(session: RealisticSession, counter: SqlCounter, user: str, pa
     assert resp.status_code == 200, resp.text
 
 
-# (case, user, target, query, max queries, max checkouts). Before batching the
-# same cases took 19/14, 19/14, 15/10 and 23/11 (queries/checkouts).
+# (case, user, target, query, max queries, max checkouts). Unbatched, the same
+# cases took 19/14, 19/14, 15/10 and 23/11; the fork's former mirrored snapshot
+# took 12/3, 12/3, 8/3 and 19/3. These pin upstream's batched snapshot.
 CASES = [
-    ("owner-default", OWNER, "session", "", 12, 3),
-    ("reader-default", READER, "session", "", 12, 3),
-    ("owner-web", OWNER, "session", _WEB, 8, 3),
-    ("reader-child", READER, "child", "", 19, 3),
+    ("owner-default", OWNER, "session", "", 16, 7),
+    ("reader-default", READER, "session", "", 16, 7),
+    ("owner-web", OWNER, "session", _WEB, 12, 5),
+    ("reader-child", READER, "child", "", 23, 7),
 ]
 
 
@@ -115,7 +116,7 @@ async def test_server_timing_header_names_each_phase(realistic: RealisticSession
     assert resp.status_code == 200
     header = resp.headers["server-timing"]
     phases = dict(re.findall(r"([a-z_]+);dur=([0-9.]+)", header))
-    for name in ("auth", "conv", "reads", "items", "liveness", "usage", "agent", "build"):
+    for name in ("reads", "snapshot"):
         assert name in phases, header
     assert "encode" in phases, header
     assert list(phases)[-1] == "total", header

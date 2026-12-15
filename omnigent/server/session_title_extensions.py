@@ -323,7 +323,7 @@ class ForkAwareTitleCoordinator(BackgroundSessionTitleCoordinator):
             await asyncio.to_thread(
                 self._conversation_store.set_labels, session_id, {TITLE_AUTO_LABEL: "1"}
             )
-        except Exception:  # noqa: BLE001 - provenance is best-effort metadata
+        except Exception:
             _logger.warning("failed to mark auto title session=%s", session_id, exc_info=True)
 
     def note_completed_turn(
@@ -472,7 +472,7 @@ class ForkAwareTitleCoordinator(BackgroundSessionTitleCoordinator):
             _logger.info("background session re-title timed out session=%s", session_id)
         except asyncio.CancelledError:
             raise
-        except Exception:  # noqa: BLE001 - background metadata must never fail the turn
+        except Exception:
             _logger.warning(
                 "background session re-title failed session=%s", session_id, exc_info=True
             )

@@ -83,13 +83,11 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  // Clear any pending pill/batch before unmounting so a Sonner timer queued
-  // during a fake-timer test can't fire into a torn-down module (where the
-  // mocked `toast` is gone) and surface as an unhandled error.
+  // Unmount before dismissing so Sonner doesn't schedule an uncancelled
+  // exit-animation setTimeout that can fire after jsdom teardown.
+  cleanup();
   resetArchiveUndoBatchForTests();
   toast.dismiss();
-  cleanup();
-  // Always leave real timers installed so no fake-timer state escapes the file.
   vi.useRealTimers();
 });
 
@@ -139,24 +137,42 @@ describe("showArchiveUndoToast", () => {
   });
 
   it("starts a fresh batch after an Undo", async () => {
-    mountToaster();
-    await show(["a", "b"]);
-    await screen.findByText("Archived 2 sessions");
-    act(() => {
-      fireEvent.click(screen.getByRole("button", { name: "Undo" }));
-    });
-    expect(mocks.undoArchiveConversations).toHaveBeenLastCalledWith(queryClient, convs("a", "b"));
-    // Let the dismissed toast finish animating out before reusing the toast id.
-    await waitFor(() => expect(screen.queryByText(/^Archived/)).not.toBeInTheDocument());
+    vi.useFakeTimers();
+    try {
+      mountToaster();
+      await show(["a", "b"]);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      screen.getByText("Archived 2 sessions");
+      act(() => {
+        fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+      });
+      expect(mocks.undoArchiveConversations).toHaveBeenLastCalledWith(queryClient, convs("a", "b"));
+      // Finish the exit animation before reusing the toast id.
+      await act(async () => {
+        await vi.runAllTimersAsync();
+      });
+      expect(screen.queryByText(/^Archived/)).not.toBeInTheDocument();
 
-    // A later archive is its own batch, not appended to the undone one: it reads
-    // "1 session" and undoing again restores only the new id.
-    await show(["x"]);
-    await screen.findByText("Archived 1 session");
-    act(() => {
-      fireEvent.click(screen.getByRole("button", { name: "Undo" }));
-    });
-    expect(mocks.undoArchiveConversations).toHaveBeenLastCalledWith(queryClient, convs("x"));
+      // A later archive is its own batch, not appended to the undone one.
+      await show(["x"]);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      screen.getByText("Archived 1 session");
+      act(() => {
+        fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+      });
+      expect(mocks.undoArchiveConversations).toHaveBeenLastCalledWith(queryClient, convs("x"));
+    } finally {
+      // Unmount to cancel close timers, then drain queued removal callbacks.
+      cleanup();
+      await act(async () => {
+        await vi.runAllTimersAsync();
+      });
+      vi.useRealTimers();
+    }
   });
 
   it("navigates to the archived-sessions settings page via View archived", async () => {
@@ -168,6 +184,7 @@ describe("showArchiveUndoToast", () => {
       fireEvent.click(screen.getByRole("button", { name: "View archived" }));
     });
     expect(navigate).toHaveBeenCalledWith("/settings/archived");
+    await waitFor(() => expect(screen.queryByText(/^Archived/)).not.toBeInTheDocument());
   });
 
   it("bounds the merged pill by an absolute deadline instead of resetting it", async () => {
@@ -200,10 +217,11 @@ describe("showArchiveUndoToast", () => {
       //   t=4 → min(3000, 5000-4000) = 1000  (closes at t=5s, not t=4+3=7s)
       expect(mocks.toastDurations).toEqual([3000, 3000, 1000]);
     } finally {
+      cleanup();
       resetArchiveUndoBatchForTests();
       toast.dismiss();
       await act(async () => {
-        await vi.runOnlyPendingTimersAsync();
+        await vi.runAllTimersAsync();
       });
       vi.useRealTimers();
     }
@@ -232,10 +250,11 @@ describe("showArchiveUndoToast", () => {
       // Only the fresh id, never the expired "old".
       expect(mocks.undoArchiveConversations).toHaveBeenLastCalledWith(queryClient, convs("new"));
     } finally {
+      cleanup();
       resetArchiveUndoBatchForTests();
       toast.dismiss();
       await act(async () => {
-        await vi.runOnlyPendingTimersAsync();
+        await vi.runAllTimersAsync();
       });
       vi.useRealTimers();
     }

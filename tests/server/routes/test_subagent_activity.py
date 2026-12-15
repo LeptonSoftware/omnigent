@@ -12,7 +12,12 @@ from omnigent.server.routes._sessions.orchestration import (
     _persist_external_conversation_items,
 )
 from omnigent.server.schemas import SessionEventInput
-from omnigent.server.subagent_activity import record_subagent_activity
+from omnigent.server.subagent_activity import (
+    _NATIVE_REQUEST_SCAN_PAGES,
+    _native_request_id,
+    claude_subagent_completion_markers,
+    record_subagent_activity,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
 
@@ -85,6 +90,87 @@ async def test_side_chat_child_records_no_lifecycle_notices(
 
 def _message(text: str) -> dict[str, Any]:
     return {"role": "user", "is_meta": True, "content": [{"type": "input_text", "text": text}]}
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("", []),
+        ("<task-notification>" * 10, []),
+        (
+            "prefix</task-notification><task-notification>\n"
+            "<task-id> agent-1 </task-id>\n<status>completed</status>\n"
+            "</task-notification>suffix",
+            [("agent-1", {"kind": "task", "status": "completed"})],
+        ),
+        (
+            "<task-notification><task-id>agent-1</task-id><status>completed</status>"
+            "</task-notification><task-notification>"
+            "<tool-use-id>tool-1</tool-use-id><status>killed</status>"
+            "</task-notification><task-notification>unfinished",
+            [
+                ("agent-1", {"kind": "task", "status": "completed"}),
+                ("tool-1", {"kind": "call", "status": "cancelled"}),
+            ],
+        ),
+        (
+            "<task-notification><task-id>agent-1</task-id><status>failed</status>"
+            "<task-notification><tool-use-id>tool-1</tool-use-id>"
+            "</task-notification><task-id>outside</task-id></task-notification>",
+            [
+                ("agent-1", {"kind": "task", "status": "failed"}),
+                ("tool-1", {"kind": "call", "status": "failed"}),
+            ],
+        ),
+        (
+            "<task-notification></task-notification><task-notification>"
+            "<task-id>agent-1</task-id><status>running</status></task-notification>",
+            [],
+        ),
+        (
+            "<task-notification><task-id>agent-1</task-id><status>completed</status>"
+            "</task-notification><task-notification>"
+            "<task-id>agent-1</task-id><status>failed</status></task-notification>",
+            [("agent-1", {"kind": "task", "status": "failed"})],
+        ),
+        (
+            "<task-notification extra><task-id>agent-1</task-id>"
+            "<status>completed</status></task-notification>",
+            [],
+        ),
+    ],
+    ids=["empty", "unclosed", "multiline", "adjacent", "nested", "nonterminal", "repeat", "exact"],
+)
+def test_claude_completion_notification_envelopes(
+    text: str, expected: list[tuple[str, dict[str, str]]]
+) -> None:
+    item = NewConversationItem(
+        type="message", response_id="turn", data=MessageData(**_message(text))
+    )
+    markers = claude_subagent_completion_markers(item)
+    assert [(marker.data.resource_id, marker.data.resource) for marker in markers] == expected
+
+
+@pytest.mark.parametrize("opening_count", [100, 4000])
+def test_unclosed_task_notifications_use_one_delimiter_search(
+    opening_count: int,
+) -> None:
+    searches: list[tuple[str, int]] = []
+
+    class CountedText(str):
+        def find(self, sub: str, start: int = 0, end: int | None = None) -> int:
+            searches.append((sub, start))
+            return super().find(sub, start, len(self) if end is None else end)
+
+    text = CountedText("<task-notification>" * opening_count)
+    item = NewConversationItem(
+        type="message", response_id="turn", data=MessageData(**_message(text))
+    )
+    assert claude_subagent_completion_markers(item) == []
+    assert searches == [
+        ("<task-notification>", 0),
+        ("</task-notification>", len("<task-notification>")),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -219,3 +305,66 @@ async def test_claude_completion_survives_retries_and_late_child_discovery(
         "title": "Inspect authentication",
         **({"status": expected} if expected else {}),
     }
+
+
+def _child_item(role: str, response_id: str, *, is_meta: bool = False) -> NewConversationItem:
+    return NewConversationItem(
+        type="message",
+        response_id=response_id,
+        data=MessageData(
+            role=role,
+            agent="Claude",
+            is_meta=is_meta,
+            content=[{"type": "input_text" if role == "user" else "output_text", "text": "x"}],
+        ),
+    )
+
+
+def _record_selects(statements: list[str]) -> Any:
+    def record(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if statement.lstrip().upper().startswith("SELECT"):
+            statements.append(statement)
+
+    return record
+
+
+def test_native_request_id_for_absent_response_reads_once(db_uri: str) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    child = store.create_conversation()
+    store.append(child.id, [_child_item("assistant", f"r{i}") for i in range(450)])
+    statements: list[str] = []
+    record = _record_selects(statements)
+    event.listen(store._conv_engine, "after_cursor_execute", record)
+    try:
+        assert _native_request_id(child.id, "toolu_never_a_response", store) is None
+    finally:
+        event.remove(store._conv_engine, "after_cursor_execute", record)
+    assert len(statements) == 1
+
+
+@pytest.mark.parametrize("request_in_response", [False, True])
+def test_native_request_id_finds_request_before_response(
+    db_uri: str, request_in_response: bool
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    child = store.create_conversation()
+    request_response = "r1" if request_in_response else "r0"
+    [request] = store.append(child.id, [_child_item("user", request_response)])
+    store.append(
+        child.id,
+        [_child_item("user", "r1", is_meta=True)]
+        + [_child_item("assistant", "r1") for _ in range(250)]
+        + [_child_item("user", "r2"), _child_item("assistant", "r2")],
+    )
+    assert _native_request_id(child.id, "r1", store) == request.id
+
+
+def test_native_request_id_walk_is_bounded(db_uri: str) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    child = store.create_conversation()
+    store.append(child.id, [_child_item("user", "r0")])
+    store.append(
+        child.id,
+        [_child_item("assistant", "r1") for _ in range(_NATIVE_REQUEST_SCAN_PAGES * 100 + 50)],
+    )
+    assert _native_request_id(child.id, "r1", store) is None

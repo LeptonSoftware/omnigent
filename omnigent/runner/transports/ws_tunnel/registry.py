@@ -35,11 +35,12 @@ import contextlib
 import logging
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from itertools import count
 from typing import Protocol
+from weakref import WeakValueDictionary
 
 import httpx
 
@@ -48,11 +49,14 @@ from omnigent.runner.transports.ws_tunnel.diagnostics import OutboundFrame, Tunn
 from omnigent.runner.transports.ws_tunnel.frames import (
     Frame,
     HelloFrame,
+    PendingBodyChunk,
+    RequestCancelFrame,
     ResponseBodyFrame,
     ResponseEndFrame,
     ResponseHeadFrame,
     WSCloseFrame,
     WSFrame,
+    encode_frame,
 )
 
 _logger = logging.getLogger(__name__)
@@ -71,6 +75,23 @@ class WebSocketLike(Protocol):
     async def send_text(self, data: str) -> None: ...
 
     async def receive_text(self) -> str: ...
+
+
+@dataclass(frozen=True)
+class TunnelEnd:
+    """How one tunnel connection ended, before registry cleanup touched it.
+
+    :param at: Unix epoch seconds when the route's socket loop ended.
+    :param peer_code: Close code the runner's side ended with, e.g. ``1006``;
+        ``None`` when the loop ended without a peer disconnect.
+    :param peer_reason: Reason in the runner's close frame, or ``None``.
+    :param server_code: Close code this server requested before the end, or ``None``.
+    """
+
+    at: float
+    peer_code: int | None
+    peer_reason: str | None
+    server_code: int | None
 
 
 @dataclass
@@ -99,6 +120,8 @@ class RunnerSession:
         ownership: only the owner (or an admin) may bind sessions
         to this runner.
     :param generation: Process-unique connection generation for initialization readiness.
+    :param superseded: Whether a newer tunnel replaced this connection, retained
+        after that replacement disconnects so delayed cleanup cannot own its outage.
     :param in_flight: Per-req_id reassembly state. Each entry holds
         a head Future + body queue + end Event so the transport can
         await heads, iterate body chunks, and detect end.
@@ -107,6 +130,8 @@ class RunnerSession:
     :param close_reason: Reason accompanying ``close_code``.
     :param peer_close_reason: Reason in the runner's own close frame, e.g.
         ``RUNNER_IDLE_SHUTDOWN_CLOSE_REASON``; ``None`` until the runner closes.
+    :param ended: How the socket loop ended, captured before cleanup records
+        its own close; ``None`` until the route's loop ends.
     :param diagnostics: Timing observations owned by this connection's socket loop.
     """
 
@@ -120,6 +145,7 @@ class RunnerSession:
     owner: str | None
     last_frame_monotonic: float = field(default_factory=time.monotonic, kw_only=True)
     generation: int = field(default_factory=lambda: next(_connection_generations))
+    superseded: bool = field(default=False, init=False)
     in_flight: dict[str, RequestState] = field(default_factory=dict)
     # Per-channel state for tunneled WebSocket attaches.  Keys are
     # 8-char hex channel ids; values hold the inbound queue consumed
@@ -128,6 +154,7 @@ class RunnerSession:
     close_code: int | None = None
     close_reason: str | None = None
     peer_close_reason: str | None = None
+    ended: TunnelEnd | None = None
     diagnostics: TunnelDiagnostics = field(default_factory=TunnelDiagnostics)
 
 
@@ -161,6 +188,10 @@ class RequestState:
     body_queue: asyncio.Queue[ResponseBodyFrame | None]
     end_event: asyncio.Event = field(default_factory=asyncio.Event)
     aborted_with: BaseException | None = None
+    # The request's own frame while it may still be queued; emptied when the request closes.
+    request_frame: OutboundFrame | None = None
+    # Its body chunks while they may still be queued, emptied with it.
+    body_frames: list[OutboundFrame] = field(default_factory=list)
 
 
 # Inbound channel-queue item shape:
@@ -232,6 +263,7 @@ class TunnelRegistry:
         max_connect_waiters_per_runner: int = 1024,
         max_connect_waiters_total: int = 8192,
         on_retire: Callable[[str], None] | None = None,
+        on_work_dispatched: Callable[[str], None] | None = None,
     ) -> None:
         """
         Create an empty runner tunnel registry.
@@ -249,6 +281,9 @@ class TunnelRegistry:
         :param on_retire: Called with the runner id whenever this server
             retires a live tunnel on purpose (:meth:`deregister` with
             ``retire=True``), before the close reaches the runner.
+        :param on_work_dispatched: Called with the runner id after a session
+            event (``POST /v1/sessions/{id}/events``) is sent to it, so the
+            managed-sandbox keepalive learns about new work before the next pong.
         :raises ValueError: If either waiter limit is less than one.
         """
         if max_connect_waiters_per_runner < 1:
@@ -256,12 +291,28 @@ class TunnelRegistry:
         if max_connect_waiters_total < 1:
             raise ValueError("max_connect_waiters_total must be at least 1")
         self._sessions: dict[str, RunnerSession] = {}
+        # Deregistered routes can still be joining initializer cleanup. Keep their
+        # replacement identity without retaining finished connections or runner ids.
+        self._latest_sessions: WeakValueDictionary[str, RunnerSession] = WeakValueDictionary()
         self._connect_waits: dict[str, RunnerConnectWaitState] = {}
         self._max_connect_waiters_per_runner = max_connect_waiters_per_runner
         self._max_connect_waiters_total = max_connect_waiters_total
         self._connect_waiter_total = 0
         self._on_retire = on_retire
+        self._on_work_dispatched = on_work_dispatched
         self._lock = threading.RLock()
+
+    def note_work_dispatched(self, runner_id: str) -> None:
+        """Report that a session event was just sent to *runner_id*; never raises.
+
+        :param runner_id: Runner that received the event.
+        """
+        if self._on_work_dispatched is None:
+            return
+        try:
+            self._on_work_dispatched(runner_id)
+        except Exception:
+            _logger.exception("work-dispatched hook failed for runner %s", runner_id)
 
     # ── Session lifecycle ────────────────────────────────
 
@@ -304,6 +355,10 @@ class TunnelRegistry:
             last_frame_monotonic=time.monotonic(),
         )
         with self._lock:
+            previous = self._latest_sessions.get(runner_id)
+            if previous is not None:
+                previous.superseded = True
+            self._latest_sessions[runner_id] = session
             old = self._sessions.pop(runner_id, None)
             if old is not None:
                 self.record_close(old, code=4000, reason="tunnel replaced")
@@ -489,7 +544,7 @@ class TunnelRegistry:
 
         try:
             return await asyncio.wait_for(future, timeout=timeout_s)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             return None
         finally:
             with self._lock:
@@ -634,7 +689,43 @@ class TunnelRegistry:
             target = session or self._sessions.get(runner_id)
             if target is None:
                 return
-            target.in_flight.pop(req_id, None)
+            state = target.in_flight.pop(req_id, None)
+            if state is not None and state.request_frame is not None:
+                # Still queued, it is skipped unsent; already written, this frees nothing.
+                state.request_frame.data = ""
+                state.request_frame = None
+            if state is not None:
+                for body_frame in state.body_frames:
+                    body_frame.data = ""
+                state.body_frames.clear()
+
+    def cancel_request(self, runner_id: str, req_id: str, session: RunnerSession) -> None:
+        """Close a request abandoned before its response head, and tell the runner.
+
+        Its frame is dropped if still queued; one already written gets a cancel frame,
+        so the runner stops handling it. A cancel for a request it never saw is ignored.
+
+        :param runner_id: Runner id that owns the request.
+        :param req_id: Tunnel request id.
+        :param session: Session generation the request was sent on.
+        """
+        self.close_request(runner_id, req_id, session=session)
+        data = encode_frame(RequestCancelFrame(id=req_id, reason="client_disconnected"))
+
+        def _enqueue() -> None:
+            with self._lock:
+                if self._sessions.get(session.runner_id) is not session:
+                    return
+                frame = OutboundFrame(data, queued_at=session.diagnostics.timestamp())
+                session.outbound_queue.put_nowait(frame)
+                with contextlib.suppress(Exception):
+                    session.diagnostics.enqueued(
+                        frame, session.outbound_queue.qsize(), frame.queued_at
+                    )
+
+        # Runs while the caller unwinds: a loop already closed must not replace its error.
+        with contextlib.suppress(RuntimeError):
+            _call_session_soon_threadsafe(session, _enqueue)
 
     def request_is_open(self, session: RunnerSession, req_id: str) -> bool:
         """Return whether a request is still in flight on ``session``.
@@ -752,7 +843,12 @@ class TunnelRegistry:
         )
 
     async def send_text(
-        self, session: RunnerSession, data: str, *, app_ping_ts: int | None = None
+        self,
+        session: RunnerSession,
+        data: str,
+        *,
+        app_ping_ts: int | None = None,
+        request_id: str | None = None,
     ) -> None:
         """Enqueue one outbound WebSocket frame on the session's owner loop.
 
@@ -760,6 +856,8 @@ class TunnelRegistry:
             the frame.
         :param data: Encoded tunnel frame JSON.
         :param app_ping_ts: Application ping token, only for heartbeat diagnostics.
+        :param request_id: The in-flight request this frame opens, so closing that
+            request before the frame is written drops it.
         :returns: None after the frame has been accepted into the
             route-loop outbound queue.
         :raises ConnectionError: If ``session`` is no longer the
@@ -767,31 +865,66 @@ class TunnelRegistry:
         :raises Exception: Preparation or queue failures before frame acceptance
             are forwarded from the owner loop.
         """
+        await self._send(session, data, (), app_ping_ts=app_ping_ts, request_id=request_id)
+
+    async def send_request(
+        self,
+        session: RunnerSession,
+        data: str,
+        body_chunks: Sequence[PendingBodyChunk],
+        *,
+        request_id: str | None = None,
+    ) -> None:
+        """Enqueue a request frame and the binary body chunks that follow it.
+
+        They go on the queue together and in order, so the runner always sees the
+        request frame before its chunks.
+
+        :param session: Current session generation that should send the frames.
+        :param data: Encoded request frame JSON.
+        :param body_chunks: Body chunks from :func:`body_chunk_slices`.
+        :param request_id: The in-flight request they open, so closing that request
+            before they are written drops all of them.
+        :raises ConnectionError: As :meth:`send_text`.
+        """
+        await self._send(session, data, body_chunks, app_ping_ts=None, request_id=request_id)
+
+    async def _send(
+        self,
+        session: RunnerSession,
+        data: str,
+        body_chunks: Sequence[PendingBodyChunk],
+        *,
+        app_ping_ts: int | None,
+        request_id: str | None,
+    ) -> None:
+        """Enqueue *data* and any *body_chunks* on the session's owner loop."""
         requested_at = session.diagnostics.timestamp()
+        if asyncio.get_running_loop() is session.loop:
+            # Same-loop callers enqueue inline: no Future, no loop wakeup.
+            self._enqueue_outbound_frame(
+                session,
+                data,
+                requested_at=requested_at,
+                app_ping_ts=app_ping_ts,
+                request_id=request_id,
+                body_chunks=body_chunks,
+            )
+            return
+
         ack: concurrent.futures.Future[None] = concurrent.futures.Future()
 
         def _enqueue() -> None:
             """Run on ``session.loop`` and enqueue the outbound frame."""
             try:
-                with self._lock:
-                    if self._sessions.get(session.runner_id) is not session:
-                        raise ConnectionError(f"runner {session.runner_id!r} tunnel was replaced")
-                    frame = OutboundFrame(
-                        data, queued_at=session.diagnostics.timestamp(), app_ping_ts=app_ping_ts
-                    )
-                    session.outbound_queue.put_nowait(frame)
-                    # Recording or logging failures cannot undo an accepted frame.
-                    with contextlib.suppress(Exception):
-                        try:
-                            session.diagnostics.enqueued(
-                                frame, session.outbound_queue.qsize(), requested_at
-                            )
-                        except Exception:  # noqa: BLE001 — recording failures are best-effort.
-                            _logger.debug(
-                                "Runner %s outbound queue diagnostics failed",
-                                session.runner_id,
-                                exc_info=True,
-                            )
+                self._enqueue_outbound_frame(
+                    session,
+                    data,
+                    requested_at=requested_at,
+                    app_ping_ts=app_ping_ts,
+                    request_id=request_id,
+                    body_chunks=body_chunks,
+                )
             except Exception as error:  # noqa: BLE001 — forward failures across loops.
                 if not ack.done():
                     ack.set_exception(error)
@@ -801,6 +934,58 @@ class TunnelRegistry:
 
         _call_session_soon_threadsafe(session, _enqueue)
         await asyncio.wrap_future(ack)
+
+    def _enqueue_outbound_frame(
+        self,
+        session: RunnerSession,
+        data: str,
+        *,
+        requested_at: float,
+        app_ping_ts: int | None,
+        request_id: str | None,
+        body_chunks: Sequence[PendingBodyChunk] = (),
+    ) -> None:
+        """Append one outbound frame to ``session``; must run on ``session.loop``.
+
+        :param session: Session generation that should send the frame.
+        :param data: Encoded tunnel frame JSON.
+        :param requested_at: Timestamp taken when the caller requested the send.
+        :param app_ping_ts: Application ping token, only for heartbeat diagnostics.
+        :param request_id: In-flight request this frame opens, if any.
+        :param body_chunks: Body chunks queued right after the frame.
+        :returns: None once the frame is on the outbound queue.
+        :raises ConnectionError: If ``session`` was replaced or ``request_id``
+            was already closed.
+        """
+        with self._lock:
+            if self._sessions.get(session.runner_id) is not session:
+                raise ConnectionError(f"runner {session.runner_id!r} tunnel was replaced")
+            frame = OutboundFrame(
+                data, queued_at=session.diagnostics.timestamp(), app_ping_ts=app_ping_ts
+            )
+            body_frames = [
+                OutboundFrame(chunk, queued_at=frame.queued_at) for chunk in body_chunks
+            ]
+            if request_id is not None:
+                request = session.in_flight.get(request_id)
+                if request is None:
+                    # Closed before it was queued: nothing is left to send it for.
+                    raise ConnectionError(f"request {request_id!r} already closed")
+                request.request_frame = frame
+                request.body_frames = body_frames
+            session.outbound_queue.put_nowait(frame)
+            for body_frame in body_frames:
+                session.outbound_queue.put_nowait(body_frame)
+        # Recording or logging failures cannot undo an accepted frame.
+        with contextlib.suppress(Exception):
+            try:
+                session.diagnostics.enqueued(frame, session.outbound_queue.qsize(), requested_at)
+            except Exception:  # recording failures are best-effort.
+                _logger.debug(
+                    "Runner %s outbound queue diagnostics failed",
+                    session.runner_id,
+                    exc_info=True,
+                )
 
     # ── Routing incoming frames ──────────────────────────
 

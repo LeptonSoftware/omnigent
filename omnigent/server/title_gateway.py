@@ -136,7 +136,7 @@ class GatewayBackgroundTitleGenerator:
                 )
                 response.raise_for_status()
                 body = response.json()
-        except Exception:  # noqa: BLE001 - titles must never fail a turn
+        except Exception:
             _logger.warning(
                 "gateway session title failed session=%s model=%s",
                 request.session_id,

@@ -45,7 +45,7 @@ class Outer(BaseModel):
 
 def _sample() -> Outer:
     inner = Inner(
-        when=dt.datetime(2026, 10, 18, 17, 53, 1, 123456, tzinfo=dt.timezone.utc),
+        when=dt.datetime(2026, 10, 18, 17, 53, 1, 123456, tzinfo=dt.UTC),
         color=Color.RED,
         ident=uuid.UUID("12345678-1234-5678-1234-567812345678"),
     )

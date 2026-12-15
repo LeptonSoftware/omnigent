@@ -40,7 +40,12 @@ class _TokenEndpoint:
     issued: int = 0
 
     def __call__(
-        self, url: str, *, data: dict[str, str] | None = None, timeout: float | None = None
+        self,
+        url: str,
+        *,
+        data: dict[str, str] | None = None,
+        timeout: float | None = None,
+        headers: dict[str, str] | None = None,
     ) -> httpx.Response:
         assert data is not None
         self.posts.append(data["refresh_token"])
