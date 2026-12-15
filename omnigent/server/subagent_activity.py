@@ -32,6 +32,8 @@ _TASK_ID_RE = re.compile(r"<(task-id|tool-use-id)>\s*([^<]+?)\s*</\1>")
 _COMPLETION_EVENT_TYPE = "session.subagent.completion-observed"
 _COMPLETION_RESOURCE_TYPE = "subagent_completion"
 _TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
+# A request sits a turn's worth of items before its response; 20 pages bounds the walk.
+_NATIVE_REQUEST_SCAN_PAGES = 20
 
 
 def native_subagent_terminal_status(
@@ -136,26 +138,35 @@ async def _recorded_completion_status(
     return None
 
 
+def _is_native_request(item: ConversationItem) -> bool:
+    return isinstance(item.data, SlashCommandData) or (
+        isinstance(item.data, MessageData) and item.data.role == "user" and not item.data.is_meta
+    )
+
+
 def _native_request_id(child_id: str, turn_id: str, store: ConversationStore) -> str | None:
-    """Find the request preceding this response, skipping native context turns."""
-    after: str | None = None
-    found_response = False
-    while True:
+    """Find the request preceding this response, skipping native context turns.
+
+    Callers may pass a turn id that is no response id at all (a tool-use or child
+    id), so the response is located with one lookup before any paging, and the walk
+    back to its request reads at most ``_NATIVE_REQUEST_SCAN_PAGES`` pages.
+    """
+    response_item_id = store.latest_item_id_for_response(child_id, turn_id)
+    if response_item_id is None:
+        return None
+    response_item = store.get_item(child_id, response_item_id)
+    if response_item is not None and _is_native_request(response_item):
+        return response_item.id
+    after = response_item_id
+    for _ in range(_NATIVE_REQUEST_SCAN_PAGES):
         page = store.list_items(child_id, order="desc", limit=100, after=after)
         for row in page.data:
-            found_response = found_response or row.response_id == turn_id
-            if found_response and (
-                isinstance(row.data, SlashCommandData)
-                or (
-                    isinstance(row.data, MessageData)
-                    and row.data.role == "user"
-                    and not row.data.is_meta
-                )
-            ):
+            if _is_native_request(row):
                 return row.id
         if not page.has_more or page.last_id is None:
             return None
         after = page.last_id
+    return None
 
 
 async def record_subagent_activity(
