@@ -231,6 +231,7 @@ def main(argv: list[str] | None = None) -> int:
     if payload.get("hook_event_name") == "SessionEnd":
         # SessionEnd is diagnostic evidence, not a status or transcript change.
         return 0
+    lost_work = _track_open_work(bridge_dir, payload)
     _annotate_resume_session_context(bridge_dir, payload)
     if payload.get("hook_event_name") == "SessionStart" and payload.get("source") == "clear":
         rotated_session_id = _rotate_session_on_clear(bridge_dir)
@@ -246,11 +247,47 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:  # noqa: BLE001 - hook must not break Claude Code.
         print(f"omnigent claude hook: failed to record hook: {exc}", file=sys.stderr)
     conversation_url = _conversation_url_for_active_session(bridge_dir, args.conversation_url)
+    output: dict[str, object] = {}
     if conversation_url and payload.get("hook_event_name") == "SessionStart":
-        print(
-            json.dumps({"systemMessage": (f"Open this session in Omnigent: {conversation_url}")})
-        )
+        output["systemMessage"] = f"Open this session in Omnigent: {conversation_url}"
+    if lost_work:
+        output["hookSpecificOutput"] = {
+            "hookEventName": "SessionStart",
+            "additionalContext": lost_work,
+        }
+    if output:
+        print(json.dumps(output))
     return 0
+
+
+def _track_open_work(bridge_dir: Path, payload: dict[str, object]) -> str | None:
+    """
+    Keep each turn's running background work; name it when a new process resumes.
+
+    :param bridge_dir: Native Claude bridge directory.
+    :param payload: Hook payload read from Claude Code stdin.
+    :returns: The notice for a session resumed in a new process, else ``None``.
+    """
+    from omnigent.harnesses.claude_native.open_work import (
+        remember_open_work,
+        take_lost_work_notice,
+    )
+
+    event = payload.get("hook_event_name")
+    try:
+        if event == "Stop":
+            remember_open_work(payload)
+        # A launch wipes the recorded session id. When one is there, this is a
+        # ``/resume`` inside a live process, whose background work still runs.
+        elif (
+            event == "SessionStart"
+            and payload.get("source") == "resume"
+            and read_claude_session_id(bridge_dir) is None
+        ):
+            return take_lost_work_notice(str(payload.get("session_id") or ""))
+    except Exception as exc:  # noqa: BLE001 - hook must not break Claude Code.
+        print(f"omnigent claude hook: open work not tracked: {exc}", file=sys.stderr)
+    return None
 
 
 def _annotate_resume_session_context(bridge_dir: Path, payload: dict[str, object]) -> None:
